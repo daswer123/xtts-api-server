@@ -1,198 +1,208 @@
-# A simple FastAPI Server to run XTTSv2
+<div align="center">
 
-This project is inspired by [silero-api-server](https://github.com/ouoertheo/silero-api-server) and utilizes [XTTSv2](https://github.com/coqui-ai/TTS).
+# XTTS API Server
 
-This server was created for [SillyTavern](https://github.com/SillyTavern/SillyTavern) but you can use it for your needs
+**Self-hosted FastAPI server for Coqui XTTSv2 — zero-shot voice cloning in 17 languages for SillyTavern, OpenWebUI, and your own apps.**
 
-Feel free to make PRs or use the code for your own needs
+[![PyPI](https://img.shields.io/pypi/v/xtts-api-server?style=flat-square&color=blue)](https://pypi.org/project/xtts-api-server/)
+[![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue?style=flat-square)](https://www.python.org/)
+[![PyTorch](https://img.shields.io/badge/PyTorch-2.1%20%E2%80%94%202.6%2B-ee4c2c?style=flat-square)](https://pytorch.org/)
+[![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 
-There's a [google collab version](https://colab.research.google.com/drive/1b-X3q5miwYLVMuiH_T73odMO8cbtICEY?usp=sharing) you can use it if your computer is weak.
+**English** | [Русский](README.ru.md)
 
-If you are looking for an option for normal XTTS use look here [https://github.com/daswer123/xtts-webui](https://github.com/daswer123/xtts-webui)
+</div>
 
-**Recently I have little time to do this project, so I advise you to get acquainted with a [similar project](https://github.com/erew123/alltalk_tts)**
+---
 
-## Changelog
+Drop a 7-second `.wav` sample into `speakers/` (or upload it over HTTP), point SillyTavern or any REST client at `http://localhost:8020`, and get natural cloned speech with low-latency HTTP streaming, caching, and optional Low-VRAM mode.
 
-You can keep track of all changes on the [release page](https://github.com/daswer123/xtts-api-server/releases)
+| | | |
+|---|---|---|
+| **[Quick Start](#quick-start)**<br>Up and running in 2 minutes on Python 3.10–3.12 | **[Voice API & Upload](#voice-management--api)**<br>Clone, upload, delete, and stream over HTTP | **[SillyTavern & Clients](#sillytavern-integration)**<br>Drop-in TTS provider with live previews |
+| **[Docker & Multi-GPU](#docker)**<br>Pick your GPU via `.env`, persistent volumes | **[Local Streaming Mode](#local-streaming-mode)**<br>Instant playback on the host PC | **[Voice Sample Guide](#tips-for-great-voice-samples)**<br>Get clean, natural cloning on the first try |
 
-## TODO
-- [x] Make it possible to change generation parameters through the generation request and through a different endpoint
+---
 
-## Installation
+## Why XTTS API Server
 
-Simple installation :
+- **Zero-shot voice cloning in 17 languages** — English, Russian, Japanese, Chinese, Korean, Spanish, French, German, Italian, Portuguese, Polish, Turkish, Dutch, Czech, Arabic, Hungarian, and Hindi.
+- **Built for SillyTavern & OpenWebUI** — exposes `/speakers`, `/tts_to_audio/`, `/tts_stream`, and `/upload_sample` out of the box with full Swagger docs at `/docs`.
+- **Modern Python & PyTorch ready** — runs cleanly on Python 3.10–3.12 with `coqui-tts`, handles PyTorch 2.6+ `weights_only` checkpoints automatically, and no longer forces `PyAudio` / C compilers for standard HTTP mode.
+- **Fast & VRAM-friendly** — pre-computes speaker latents on startup, supports `--use-cache` (including cached `/tts_stream`), `--lowvram` offloading to RAM between requests, custom fine-tuned XTTS models, and optional `--deepspeed`.
+- **Safe by default** — HTTP requests always voice text literally (no arbitrary `.txt` file reads), and sample upload/download routes strictly block path traversal.
+
+---
+
+## Quick Start
+
+> **Python 3.10, 3.11, or 3.12** is recommended. Installing `xtts-api-server` pulls CPU PyTorch by default — install the CUDA build of PyTorch for **3–5x faster** generation on NVIDIA GPUs.
+
+### 1. Install with `pip` (Windows / Linux / macOS)
 
 ```bash
+python3 -m venv venv
+source venv/bin/activate        # Linux / macOS
+# venv\Scripts\activate         # Windows
+
+# Install GPU PyTorch first (CUDA 12.1 example; pick your CUDA version at pytorch.org)
+pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu121
+
+# Install XTTS API Server
 pip install xtts-api-server
 ```
 
-This will install all the necessary dependencies, including a **CPU support only** version of PyTorch
+<details>
+<summary>Want local host audio playback (<code>--streaming-mode</code>) or installing from source?</summary>
 
-I recommend that you install the **GPU version** to improve processing speed ( up to 3 times faster )
-
-### Windows
+**With local streaming extras** (requires `portaudio` on Linux: `sudo apt install -y portaudio19-dev`):
 ```bash
-python -m venv venv
-venv\Scripts\activate
-pip install xtts-api-server
-pip install torch==2.1.1+cu118 torchaudio==2.1.1+cu118 --index-url https://download.pytorch.org/whl/cu118
+pip install "xtts-api-server[stream]"
 ```
 
-### Linux
+**From source:**
 ```bash
-sudo apt install -y python3-dev python3-venv portaudio19-dev
-python -m venv venv
-source venv\bin\activate
-pip install xtts-api-server
-pip install torch==2.1.1+cu118 torchaudio==2.1.1+cu118 --index-url https://download.pytorch.org/whl/cu118
-```
-
-### Manual
-```bash
-# Clone REPO
 git clone https://github.com/daswer123/xtts-api-server
 cd xtts-api-server
-# Create virtual env
-python -m venv venv
-venv/scripts/activate or source venv/bin/activate
-# Install deps
-pip install -r requirements.txt
-pip install torch==2.1.1+cu118 torchaudio==2.1.1+cu118 --index-url https://download.pytorch.org/whl/cu118
-# Launch server
-python -m xtts_api_server
- 
+python3 -m venv venv
+source venv/bin/activate
+pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu121
+pip install -e .
 ```
+</details>
 
-# Use Docker image with Docker Compose
+### 2. Add a voice sample & start the server
 
-A Dockerfile is provided to build a Docker image, and a docker-compose.yml file is provided to run the server with Docker Compose as a service.
-
-You can build the image with the following command:
+Drop one or more `.wav` files into `./speakers/` (there are starter samples in [`example/`](example/)), or upload them via `POST /upload_sample` after startup.
 
 ```bash
-mkdir xtts-api-server
-cd xtts-api-server
-docker run -d daswer123/xtts-api-server
-
+python -m xtts_api_server
 ```
 
-OR
+The server starts on **`http://localhost:8020`** with interactive API docs at **`http://localhost:8020/docs`**.
+
+> On the very first run, XTTSv2 (`v2.0.2`, ~1.9 GB) downloads automatically into `xtts_models/`. Set `COQUI_TOS_AGREED=1` for non-interactive setups.
+
+### Google Colab
+
+No local GPU? Run XTTS API Server in [Google Colab](https://colab.research.google.com/drive/1YeXc3g5HG2jaAb1USrowXapZn9V-QFjq?usp=sharing) and connect SillyTavern via tunnel.
+
+---
+
+## CLI Options
+
+```bash
+python -m xtts_api_server [options]
+```
+
+| Flag | Default | What it does |
+|---|---|---|
+| `-hs`, `--host` | `localhost` | Bind address (`0.0.0.0` with `--listen`) |
+| `-p`, `--port` | `8020` | HTTP port |
+| `-d`, `--device` | `cuda` | `cpu`, `cuda`, or specific GPU like `cuda:1` |
+| `-sf`, `--speaker-folder` | `speakers/` | Directory with `.wav` files or multi-sample speaker folders |
+| `-o`, `--output` | `output/` | Directory for generated audio and cache |
+| `-mf`, `--model-folder` | `xtts_models/` | Directory for official and custom fine-tuned XTTS models |
+| `-v`, `--version` | `v2.0.2` | Official tag (`v2.0.2`, `v2.0.3`, `main`) or custom folder name in `model-folder` |
+| `-ms`, `--model-source` | `local` | `local` (recommended, supports `/tts_stream`), `apiManual`, or `api` |
+| `-t`, `--tunnel` | `""` | Public/LAN base URL used in `/speakers` preview links |
+| `--listen` | off | Bind `0.0.0.0` for LAN / Docker / remote clients |
+| `--lowvram` | off | Move model to RAM between requests to save VRAM |
+| `--use-cache` | off | Cache generated clips (works for both `/tts_to_audio/` and `/tts_stream`) |
+| `--deepspeed` | off | Enable DeepSpeed acceleration (2–3x faster on supported CUDA setups) |
+| `--streaming-mode` | off | Local host playback via RealtimeTTS (requires `[stream]` extra) |
+| `--streaming-mode-improve` | off | Local playback with Stanza tokenizer (better for Chinese/Japanese/Hindi) |
+| `--stream-play-sync` | off | Queue local playback sequentially without interrupting previous clip |
+
+**Custom / fine-tuned models:** create a subfolder inside `xtts_models/` containing `config.json`, `vocab.json`, and `model.pth`, then pass `-v my_model` or call `POST /switch_model`.
+
+---
+
+## Voice Management & API
+
+All endpoints are live at `http://localhost:8020/docs`.
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `POST` | `/tts_to_audio/` | Synthesize text and return WAV bytes (`text`, `speaker_wav`, `language`) |
+| `GET` | `/tts_stream` | Stream WAV audio chunks over HTTP (`?text=...&speaker_wav=...&language=...`) |
+| `POST` | `/tts_to_file` | Synthesize and save WAV on disk (`file_name_or_path`) |
+| `GET` | `/speakers_list` | List available speaker names |
+| `GET` | `/speakers` | SillyTavern-formatted speaker list with `preview_url` |
+| `GET` | `/speakers_list_extended` | Detailed speaker list with `can_delete` and `source` |
+| `POST` | `/upload_sample` | Upload a `.wav` voice sample (`multipart/form-data`, field `wavFile`) |
+| `DELETE` | `/voices/{voice_id}` | Delete an uploaded flat `.wav` speaker and clear its latent cache |
+| `GET` | `/sample/{file_name}` | Download/preview a speaker WAV file |
+| `GET` | `/languages` | Supported language names and codes |
+| `GET` / `POST` | `/get_tts_settings` · `/set_tts_settings` | Read or update temperature, speed, top_p, top_k, chunk size |
+| `GET` / `POST` | `/get_models_list` · `/switch_model` | List and hot-swap XTTS models |
+| `GET` / `POST` | `/get_folders` · `/set_output` · `/set_speaker_folder` | Inspect or switch working directories |
+
+### Quick `curl` examples
+
+```bash
+# Upload a new voice sample
+curl -X POST http://localhost:8020/upload_sample \
+  -F "wavFile=@my_voice.wav"
+
+# Synthesize speech to output.wav
+curl -X POST http://localhost:8020/tts_to_audio/ \
+  -H "Content-Type: application/json" \
+  -d '{"text": "Hello from XTTS API Server!", "speaker_wav": "my_voice", "language": "en"}' \
+  --output output.wav
+```
+
+---
+
+## SillyTavern Integration
+
+1. Start the server (add `--listen` if SillyTavern runs on another machine or in Docker):
+   ```bash
+   python -m xtts_api_server --listen -t http://<YOUR-LAN-IP>:8020
+   ```
+2. In SillyTavern open **Extensions → TTS**, choose **XTTSv2** as provider, and set **Provider Endpoint** to `http://127.0.0.1:8020` (or `http://<YOUR-LAN-IP>:8020` from another device).
+3. Click **Reload** to pull your voices from `speakers/`.
+
+> **Tip for HTTP Streaming in SillyTavern:** leave `--streaming-mode` **off** on the server and enable streaming in SillyTavern — it uses `GET /tts_stream` directly. (Note: Firefox has a known audio-streaming quirk with raw WAV streams; Chromium-based browsers work reliably.)
+
+---
+
+## Docker
 
 ```bash
 cd docker
-docker compose build
+# Edit .env if you want a custom port, tunnel URL, or GPU_DEVICE_ID
+docker compose up -d --build
 ```
 
-Then you can run the server with the following command:
+Data is persisted in `docker/xtts-server/` (`speakers/`, `output/`, `models/`). To run on a second GPU, set `GPU_DEVICE_ID=1` in `docker/.env`.
 
-```bash
-docker compose up # or with -d to run in background
-```
+---
 
-## Starting Server
+## Local Streaming Mode
 
-`python -m xtts_api_server` will run on default ip and port (localhost:8020)
+`--streaming-mode` and `--streaming-mode-improve` play audio **directly on the server machine's speakers** via RealtimeTTS (`pip install "xtts-api-server[stream]"`):
 
-Use the `--deepspeed` flag to process the result fast ( 2-3x acceleration )
+- Works only on the local machine running the server.
+- Uses `/tts_to_audio/` (returns 1 second of silence to SillyTavern while audio plays locally).
+- Does **not** work with HTTP `/tts_stream` — for browser/remote streaming, run the server *without* `--streaming-mode`.
 
-```
-usage: xtts_api_server [-h] [-hs HOST] [-p PORT] [-sf SPEAKER_FOLDER] [-o OUTPUT] [-t TUNNEL_URL] [-ms MODEL_SOURCE] [--listen] [--use-cache] [--lowvram] [--deepspeed] [--streaming-mode] [--stream-play-sync]
+---
 
-Run XTTSv2 within a FastAPI application
+## Tips for Great Voice Samples
 
-options:
-  -h, --help show this help message and exit
-  -hs HOST, --host HOST
-  -p PORT, --port PORT
-  -d DEVICE, --device DEVICE `cpu` or `cuda`, you can specify which video card to use, for example, `cuda:0`
-  -sf SPEAKER_FOLDER, --speaker-folder The folder where you get the samples for tts
-  -o OUTPUT, --output Output folder
-  -mf MODELS_FOLDERS, --model-folder Folder where models for XTTS will be stored, finetuned models should be stored in this folder
-  -t TUNNEL_URL, --tunnel URL of tunnel used (e.g: ngrok, localtunnel)
-  -ms MODEL_SOURCE, --model-source ["api","apiManual","local"]
-  -v MODEL_VERSION, --version You can download the official model or your own model, official version you can find [here](https://huggingface.co/coqui/XTTS-v2/tree/main)  the model version name is the same as the branch name [v2.0.2,v2.0.3, main] etc. Or you can load your model, just put model in models folder
-  --listen Allows the server to be used outside the local computer, similar to -hs 0.0.0.0
-  --use-cache Enables caching of results, your results will be saved and if there will be a repeated request, you will get a file instead of generation
-  --lowvram The mode in which the model will be stored in RAM and when the processing will move to VRAM, the difference in speed is small
-  --deepspeed allows you to speed up processing by several times, automatically downloads the necessary libraries
-  --streaming-mode Enables streaming mode, currently has certain limitations, as described below.
-  --streaming-mode-improve Enables streaming mode, includes an improved streaming mode that consumes 2gb more VRAM and uses a better tokenizer and more context.
-  --stream-play-sync Additional flag for streaming mod that allows you to play all audio one at a time without interruption
-```
+Clean reference audio matters more than length:
 
-You can specify the path to the file as text, then the path counts and the file will be voiced
+- **Length:** 7–12 seconds of natural, flowing speech (avoid long silences or breathy starts/ends).
+- **Format:** Mono, **22050 Hz**, 16-bit WAV (clean up background music/noise first).
+- **Multi-sample speakers:** create a subfolder `speakers/my_character/` with 2–5 clean clips for stronger voice consistency.
 
-You can load your own model, for this you need to create a folder in models and load the model with configs, note in the folder should be 3 files `config.json` `vocab.json` `model.pth`
+---
 
-If you want your host to listen, use -hs 0.0.0.0 or use --listen
+## Related Projects & Credits
 
-The -t or --tunnel flag is needed so that when you get speakers via get you get the correct link to hear the preview. More info [here](https://imgur.com/a/MvpFT59)
+- Looking for a full WebUI with fine-tuning? Check out **[xtts-webui](https://github.com/daswer123/xtts-webui)** or **[AllTalk TTS](https://github.com/erew123/alltalk_tts)**.
+- Thanks to **Kolja Beigel** ([RealtimeTTS](https://github.com/KoljaB/RealtimeTTS)), **erew123**, **lendot**, and community contributors.
+- Security issues? See [SECURITY.md](SECURITY.md).
 
-Model-source defines in which format you want to use xtts:
-
-1. `local` - loads version 2.0.2 by default, but you can specify the version via the -v flag, model saves into the models folder and uses `XttsConfig` and `inference`.
-2. `apiManual` - loads version 2.0.2 by default, but you can specify the version via the -v flag, model saves into the models folder and uses the `tts_to_file` function from the TTS api
-3. `api` - will load the latest version of the model. The -v flag won't work.
-
-All versions of the XTTSv2 model can be found [here](https://huggingface.co/coqui/XTTS-v2/tree/main)  the model version name is the same as the branch name [v2.0.2,v2.0.3, main] etc.
-
-The first time you run or generate, you may need to confirm that you agree to use XTTS.
-
-# About Streaming mode
-
-Streaming mode allows you to get audio and play it back almost immediately. However, it has a number of limitations.
-
-You can see how this mode works [here](https://www.youtube.com/watch?v=jHylNGQDDA0) and [here](https://www.youtube.com/watch?v=6vhrxuWcV3U)
-
-Now, about the limitations
-
-1. Can only be used on a local computer
-2. Playing audio from the your pc
-3. Does not work endpoint `tts_to_file` only `tts_to_audio` and it returns 1 second of silence.
-
-You can specify the version of the XTTS model by using the `-v` flag.
-
-Improved streaming mode is suitable for complex languages such as Chinese, Japanese, Hindi or if you want the language engine to take more information into account when processing speech.
-
-`--stream-play-sync` flag - Allows you to play all messages in queue order, useful if you use group chats. In SillyTavern you need to turn off streaming to work correctly
-
-# API Docs
-
-API Docs can be accessed from [http://localhost:8020/docs](http://localhost:8020/docs)
-
-# How to add speaker
-
-By default the `speakers` folder should appear in the folder, you need to put there the wav file with the voice sample, you can also create a folder and put there several voice samples, this will give more accurate results
-
-# Selecting Folder
-
-You can change the folders for speakers and the folder for output via the API.
-
-# Note on creating samples for quality voice cloning
-
-The following post is a quote by user [Material1276 from reddit](https://www.reddit.com/r/Oobabooga/comments/1807tsl/comment/ka5l8w9/?share_id=_5hh4KJTXrEOSP0hR0hCK&utm_content=2&utm_medium=android_app&utm_name=androidcss&utm_source=share&utm_term=1)
-
-> Some suggestions on making good samples
->
-> Keep them about 7-9 seconds long. Longer isn't necessarily better.
->
-> Make sure the audio is down sampled to a Mono, 22050Hz 16 Bit wav file. You will slow down processing by a large % and it seems cause poor quality results otherwise (based on a few tests). 24000Hz is the quality it outputs at anyway!
->
-> Using the latest version of Audacity, select your clip and Tracks > Resample to 22050Hz, then Tracks > Mix > Stereo to Mono. and then File > Export Audio, saving it as a WAV of 22050Hz
->
-> If you need to do any audio cleaning, do it before you compress it down to the above settings (Mono, 22050Hz, 16 Bit).
->
-> Ensure the clip you use doesn't have background noises or music on e.g. lots of movies have quiet music when many of the actors are talking. Bad quality audio will have hiss that needs clearing up. The AI will pick this up, even if we don't, and to some degree, use it in the simulated voice to some extent, so clean audio is key!
->
-> Try make your clip one of nice flowing speech, like the included example files. No big pauses, gaps or other sounds. Preferably one that the person you are trying to copy will show a little vocal range. Example files are in [here](https://github.com/oobabooga/text-generation-webui/tree/main/extensions/coqui_tts/voices)
->
-> Make sure the clip doesn't start or end with breathy sounds (breathing in/out etc).
->
-> Using AI generated audio clips may introduce unwanted sounds as its already a copy/simulation of a voice, though, this would need testing.
-
-# Credit
-
-1. Thanks to the author **Kolja Beigel** for the repository [RealtimeTTS](https://github.com/KoljaB/RealtimeTTS) , I took some of its code for my project.
-2. Thanks **[erew123](https://github.com/oobabooga/text-generation-webui/issues/4712#issuecomment-1825593734)** for the note about creating samples and the code to download the models
-3. Thanks **lendot** for helping to fix the multiprocessing bug and adding code to use multiple samples for speakers
+Licensed under the [MIT License](LICENSE).
