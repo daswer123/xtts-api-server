@@ -2,11 +2,11 @@
 
 # XTTS API Server
 
-**Локальный FastAPI-сервер для Coqui XTTSv2 — клонирование голоса по короткому образцу на 17 языках для SillyTavern, OpenWebUI и своих сервисов.**
+**Локальный FastAPI-сервер на базе [`xtts-core`](https://github.com/daswer123/xtts-core) — клонирование голоса на 17 языках с чистым контрактом `/api/v2/*` для XTTS Studio и 100% обратной совместимостью с SillyTavern и OpenWebUI.**
 
 [![PyPI](https://img.shields.io/pypi/v/xtts-api-server?style=flat-square&color=blue)](https://pypi.org/project/xtts-api-server/)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue?style=flat-square)](https://www.python.org/)
-[![PyTorch](https://img.shields.io/badge/PyTorch-2.1%20%E2%80%94%202.6%2B-ee4c2c?style=flat-square)](https://pytorch.org/)
+[![xtts-core](https://img.shields.io/badge/xtts--core-%3E%3D0.1.0-7c3aed?style=flat-square)](https://pypi.org/project/xtts-core/)
 [![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 
 [English](README.md) | **Русский**
@@ -15,28 +15,27 @@
 
 ---
 
-Положи 7-секундный `.wav` в папку `speakers/` (или загрузи его прямо по HTTP), укажи в SillyTavern адрес `http://localhost:8020` — и получай живую озвучку клонированным голосом с потоковой отдачей, кэшированием и режимом экономии видеопамяти.
+Положи 7-секундный `.wav` в папку `speakers/` (или загрузи его по HTTP), подключи SillyTavern, OpenWebUI или XTTS Studio к `http://localhost:8020` — и получай живую озвучку с HTTP-стримингом, историей дублей, пакетной озвучкой с SSE-прогрессом, кэшем и режимом экономии видеопамяти.
 
 | | | |
 |---|---|---|
-| **[Быстрый старт](#быстрый-старт)**<br>Запуск за 2 минуты на Python 3.10–3.12 | **[API и загрузка голосов](#управление-голосами-и-api)**<br>Озвучка, стриминг, загрузка и удаление голосов | **[Подключение к SillyTavern](#подключение-к-sillytavern)**<br>Готовый провайдер с предпрослушиванием |
-| **[Docker и выбор GPU](#docker)**<br>Настройка видеокарты через `.env` и тома | **[Локальный стриминг](#локальный-режим-стриминга)**<br>Мгновенное воспроизведение на компьютере | **[Советы по сэмплам](#как-подготовить-хороший-образец-голоса)**<br>Как получить чистый голос с первой попытки |
+| **[Быстрый старт](#быстрый-старт)**<br>Запуск за 2 минуты на Python 3.10–3.12 | **[REST API v2 (`/api/v2/*`)](#api-v2-xtts-studio)**<br>Типизированный JSON, история, стриминг и SSE-батчи | **[Legacy API и SillyTavern](#legacy-api-sillytavern-и-openwebui)**<br>100% совместимость со всеми существующими клиентами |
+| **[Docker и выбор GPU](#docker)**<br>Настройка видеокарты через `.env` и тома | **[Параметры запуска](#параметры-запуска)**<br>Бэкенд (`coqui`/`auralis`), dtype, lowvram, кэш | **[Советы по сэмплам](#как-подготовить-хороший-образец-голоса)**<br>Как получить чистый голос с первой попытки |
 
 ---
 
-## Что умеет сервер
+## Что нового в v1.0.0
 
-- **Клонирование голоса на 17 языках** — русский, английский, японский, китайский, корейский, испанский, французский, немецкий, итальянский, португальский, польский, турецкий, нидерландский, чешский, арабский, венгерский и хинди.
-- **Создан для SillyTavern и OpenWebUI** — из коробки работают `/speakers`, `/tts_to_audio/`, `/tts_stream` и `/upload_sample`, а интерактивная документация открывается на `/docs`.
-- **Актуальные Python и PyTorch** — работает на Python 3.10–3.12 с `coqui-tts`, автоматически совместим с `weights_only` в PyTorch 2.6+ и больше не требует `PyAudio` и компилятор C для обычного HTTP-сервера.
-- **Быстро и бережно к VRAM** — заранее вычисляет латенты голосов на старте, умеет кэшировать ответы (`--use-cache`, включая `/tts_stream`), выгружать модель в ОЗУ в простое (`--lowvram`), подхватывать дообученные модели и ускоряться через `--deepspeed`.
-- **Безопаснее по умолчанию** — HTTP API всегда озвучивает текст буквально (не читает произвольные `.txt`-файлы с диска), а загрузка и выдача образцов защищены от выхода за пределы каталога.
+- **Общее ML-ядро `xtts-core>=0.1.0`** — вся ML-обвязка (совместимость с PyTorch 2.6+ `weights_only`, атомарная загрузка моделей с манифестами через `ModelStore`, безопасный `VoiceRegistry`, LRU `VoiceCache` и потокобезопасный `XttsEngine`) вынесена в общий пакет `xtts-core`.
+- **Чистый контракт `/api/v2/*`** — полностью совместим с `xtts-studio-ui`: `/api/v2/health`, `/api/v2/models`, `/api/v2/voices`, `/api/v2/tts/synthesize`, `/api/v2/tts/stream`, `/api/v2/history` и `/api/v2/jobs/batch` (с SSE-стримом прогресса и ZIP-выгрузкой).
+- **100% обратная совместимость legacy-роутов** — все эндпоинты для SillyTavern и OpenWebUI (`/tts_to_audio/`, `/tts_stream`, `/tts_to_file`, `/speakers`, `/speakers_list`, `/speakers_list_extended`, `/upload_sample`, `/sample/*`, `/switch_model` и др.) сохранены без изменений контракта.
+- **Легче и чище** — удалены дубли ML-хелперов и встроенная копия `RealtimeTTS`; HTTP-стриминг работает из коробки без `PyAudio` и компиляторов C.
 
 ---
 
 ## Быстрый старт
 
-> Рекомендуется **Python 3.10, 3.11 или 3.12**. По умолчанию `pip install xtts-api-server` ставит CPU-версию PyTorch — для ускорения в **3–5 раз** на видеокарте NVIDIA сначала поставь PyTorch с CUDA.
+> Рекомендуется **Python 3.10, 3.11 или 3.12**. Для ускорения в **3–5 раз** на видеокарте NVIDIA сначала поставь PyTorch с CUDA.
 
 ### 1. Установка через `pip` (Windows / Linux / macOS)
 
@@ -48,19 +47,13 @@ source venv/bin/activate        # Linux / macOS
 # Сначала PyTorch с CUDA (пример для CUDA 12.1; свою версию выбери на pytorch.org)
 pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu121
 
-# Затем сам сервер
+# Затем сам сервер (xtts-core>=0.1.0 подтянется автоматически)
 pip install xtts-api-server
 ```
 
 <details>
-<summary>Нужно локальное воспроизведение (<code>--streaming-mode</code>) или установка из исходников?</summary>
+<summary>Установка из исходников</summary>
 
-**С дополнением для локального стриминга** (на Linux потребуется `sudo apt install -y portaudio19-dev`):
-```bash
-pip install "xtts-api-server[stream]"
-```
-
-**Из исходников:**
 ```bash
 git clone https://github.com/daswer123/xtts-api-server
 cd xtts-api-server
@@ -73,7 +66,7 @@ pip install -e .
 
 ### 2. Добавь голос и запусти сервер
 
-Положи `.wav`-файлы в папку `./speakers/` (примеры лежат в [`example/`](example/)) либо загрузи их через `POST /upload_sample` уже после запуска.
+Положи `.wav`-файлы в папку `./speakers/` (примеры лежат в [`example/`](example/)) либо загрузи их через `POST /api/v2/voices` или `POST /upload_sample` уже после запуска.
 
 ```bash
 python -m xtts_api_server
@@ -81,7 +74,7 @@ python -m xtts_api_server
 
 Сервер поднимется на **`http://localhost:8020`**, а Swagger-документация — на **`http://localhost:8020/docs`**.
 
-> При первом запуске модель XTTSv2 (`v2.0.2`, ~1.9 ГБ) скачается автоматически в `xtts_models/`. Для запуска без интерактивного подтверждения лицензии задай переменную `COQUI_TOS_AGREED=1`.
+> При первом запуске модель XTTSv2 (`v2.0.2`, ~1.9 ГБ) атомарно скачается в `xtts_models/` через `xtts-core`. Для запуска без интерактивного подтверждения лицензии задай `COQUI_TOS_AGREED=1`.
 
 ### Google Colab
 
@@ -99,28 +92,50 @@ python -m xtts_api_server [флаги]
 |---|---|---|
 | `-hs`, `--host` | `localhost` | Адрес привязки (`0.0.0.0` при `--listen`) |
 | `-p`, `--port` | `8020` | Порт HTTP-сервера |
-| `-d`, `--device` | `cuda` | `cpu`, `cuda` или конкретная видеокарта, например `cuda:1` |
+| `-d`, `--device` | `cuda` | `auto`, `cpu`, `cuda`, `cuda:1` или `mps` |
+| `--backend` | `coqui` | Бэкенд инференса `xtts-core` (`coqui` или `auralis`) |
+| `--dtype` | `auto` | Точность весов (`auto`, `fp16`, `bf16`, `fp32`) |
 | `-sf`, `--speaker-folder` | `speakers/` | Папка с `.wav`-образцами и подпапками мульти-голосов |
-| `-o`, `--output` | `output/` | Папка для выходных файлов и кэша |
+| `-o`, `--output` | `output/` | Папка для выходных файлов, истории v2, батчей и кэша |
 | `-mf`, `--model-folder` | `xtts_models/` | Папка с официальными и дообученными моделями XTTS |
 | `-v`, `--version` | `v2.0.2` | Официальная версия (`v2.0.2`, `v2.0.3`, `main`) или имя своей папки модели |
-| `-ms`, `--model-source` | `local` | `local` (рекомендуется, поддерживает `/tts_stream`), `apiManual` или `api` |
-| `-t`, `--tunnel` | `""` | Внешний или LAN-адрес для ссылок предпрослушивания в `/speakers` |
+| `-t`, `--tunnel` | `""` | Внешний или LAN-адрес для ссылок предпрослушивания в legacy `/speakers` |
 | `--listen` | выкл. | Слушать `0.0.0.0` для доступа по локальной сети или из Docker |
 | `--lowvram` | выкл. | Выгружать модель в оперативную память между запросами |
 | `--use-cache` | выкл. | Кэшировать озвучку (работает и для `/tts_to_audio/`, и для `/tts_stream`) |
-| `--deepspeed` | выкл. | Ускорение через DeepSpeed (в 2–3 раза быстрее на поддерживаемой CUDA) |
-| `--streaming-mode` | выкл. | Локальное воспроизведение через RealtimeTTS (нужен `[stream]`) |
-| `--streaming-mode-improve` | выкл. | Локальное воспроизведение с токенизатором Stanza (лучше для китайского/японского/хинди) |
-| `--stream-play-sync` | выкл. | Воспроизводить реплики строго по очереди без перебивания |
+| `--deepspeed` | выкл. | Ускорение через DeepSpeed на поддерживаемой CUDA |
 
-**Свои дообученные модели:** положи папку с `config.json`, `vocab.json` и `model.pth` внутрь `xtts_models/`, затем передай `-v имя_модели` или вызови `POST /switch_model`.
+**Свои дообученные модели:** положи папку с `config.json`, `vocab.json` и `model.pth` внутрь `xtts_models/`, затем передай `-v имя_модели`, вызови `POST /api/v2/models/load` или legacy `POST /switch_model`.
 
 ---
 
-## Управление голосами и API
+## API v2 (XTTS Studio)
 
-Полная схема доступна на `http://localhost:8020/docs`.
+Чистый типизированный JSON + SSE API, совместимый с `xtts-studio-ui`:
+
+| Метод | Маршрут | Назначение |
+|---|---|---|
+| `GET` | `/api/v2/health` | Статус, версия, активная модель, GPU-телеметрия и возможности сервера |
+| `GET` | `/api/v2/models` | Список официальных и дообученных моделей с размером и статусом |
+| `POST` | `/api/v2/models/load` · `/api/v2/models/{id}/activate` | Горячее переключение активной модели XTTS |
+| `DELETE` | `/api/v2/models/{id}` | Удаление неактивной локальной модели |
+| `GET` | `/api/v2/voices` | Список голосов с длительностью, тегами и ссылкой на превью |
+| `POST` | `/api/v2/voices` | Загрузка `.wav`-голоса (`multipart/form-data`: `file`, `name`, `language`) |
+| `GET` | `/api/v2/voices/{id}/preview` | Прослушивание/скачивание WAV-превью голоса |
+| `DELETE` | `/api/v2/voices/{id}` | Удаление загруженного `.wav`-голоса и сброс кэша латентов |
+| `POST` | `/api/v2/tts/synthesize` | Синтез речи с сохранением в историю и возвратом `AudioTrack` (+ `peaks`) |
+| `POST` | `/api/v2/tts/stream` | Потоковая отдача WAV по HTTP (`POST` JSON `SynthesisParams`) |
+| `GET` | `/api/v2/history` (алиас `/api/v2/tts/history`) | Список сгенерированных дублей |
+| `GET` | `/api/v2/history/{id}/audio` | Скачивание WAV-файла дубля |
+| `DELETE` | `/api/v2/history/{id}` | Удаление дубля из истории и с диска |
+| `POST` | `/api/v2/jobs/batch` (алиас `/api/v2/batch/start`) | Запуск асинхронной пакетной озвучки |
+| `GET` | `/api/v2/jobs/batch/{id}/events` (алиас `/api/v2/batch/{id}/events`) | SSE-поток (`text/event-stream`) прогресса батча |
+
+---
+
+## Legacy API (SillyTavern и OpenWebUI)
+
+Полная обратная совместимость с `v0.10.x`:
 
 | Метод | Маршрут | Что делает |
 |---|---|---|
@@ -141,11 +156,16 @@ python -m xtts_api_server [флаги]
 ### Примеры запросов
 
 ```bash
-# Загрузить новый голос
-curl -X POST http://localhost:8020/upload_sample \
-  -F "wavFile=@my_voice.wav"
+# Загрузить новый голос через v2 API
+curl -X POST http://localhost:8020/api/v2/voices \
+  -F "file=@my_voice.wav" -F "name=my_voice" -F "language=ru"
 
-# Озвучить фразу в output.wav
+# Озвучить фразу через v2 API
+curl -X POST http://localhost:8020/api/v2/tts/synthesize \
+  -H "Content-Type: application/json" \
+  -d '{"text": "Привет от XTTS API Server v1.0!", "voice_id": "my_voice", "language": "auto"}'
+
+# Legacy-озвучка для SillyTavern
 curl -X POST http://localhost:8020/tts_to_audio/ \
   -H "Content-Type: application/json" \
   -d '{"text": "Привет от XTTS API Server!", "speaker_wav": "my_voice", "language": "ru"}' \
@@ -163,8 +183,6 @@ curl -X POST http://localhost:8020/tts_to_audio/ \
 2. В SillyTavern открой **Extensions → TTS**, выбери провайдер **XTTSv2** и укажи **Provider Endpoint** `http://127.0.0.1:8020` (или `http://<IP-СЕРВЕРА>:8020` для доступа по сети).
 3. Нажми **Reload**, чтобы подтянуть голоса из `speakers/`.
 
-> **Совет про HTTP-стриминг в SillyTavern:** не включай `--streaming-mode` на сервере, просто включи стриминг в самом SillyTavern — он работает напрямую через `GET /tts_stream`. (В Firefox есть известная особенность с сырым WAV-потоком; в браузерах на базе Chromium всё звучит стабильно.)
-
 ---
 
 ## Docker
@@ -176,16 +194,6 @@ docker compose up -d --build
 ```
 
 Все данные сохраняются в `docker/xtts-server/` (`speakers/`, `output/`, `models/`). Чтобы запустить контейнер на второй видеокарте, пропиши `GPU_DEVICE_ID=1` в `docker/.env`.
-
----
-
-## Локальный режим стриминга
-
-Флаги `--streaming-mode` и `--streaming-mode-improve` проигрывают звук **напрямую на колонках того компьютера, где запущен сервер**, через RealtimeTTS (`pip install "xtts-api-server[stream]"`):
-
-- Работает только локально на хосте сервера.
-- Использует `/tts_to_audio/` (отдаёт SillyTavern 1 секунду тишины, пока речь идёт в локальные колонки).
-- Несовместим с HTTP `/tts_stream` — для потоковой отдачи в браузер или на телефон запускай сервер *без* `--streaming-mode`.
 
 ---
 
@@ -201,8 +209,8 @@ docker compose up -d --build
 
 ## Полезные ссылки и благодарности
 
-- Нужен полноценный веб-интерфейс с дообучением моделей? Посмотри **[xtts-webui](https://github.com/daswer123/xtts-webui)** или **[AllTalk TTS](https://github.com/erew123/alltalk_tts)**.
-- Спасибо **Kolja Beigel** ([RealtimeTTS](https://github.com/KoljaB/RealtimeTTS)), **erew123**, **lendot** и всем участникам сообщества.
+- Общее ML-ядро: **[`xtts-core`](https://github.com/daswer123/xtts-core)**
+- Веб-интерфейс и дообучение: **[`xtts-webui`](https://github.com/daswer123/xtts-webui)** · **[`xtts-finetune-webui`](https://github.com/daswer123/xtts-finetune-webui)**
 - Нашли уязвимость? См. [SECURITY.md](SECURITY.md).
 
 Распространяется под лицензией [MIT](LICENSE).

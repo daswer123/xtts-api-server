@@ -1,599 +1,529 @@
-# tts.py
+"""TTS wrapper bridging legacy xtts-api-server routes and v2 API onto xtts-core."""
 
-import torch
-import torchaudio
+from __future__ import annotations
 
-from TTS.api import TTS
-
-from TTS.tts.configs.xtts_config import XttsConfig
-from TTS.tts.models.xtts import Xtts
+from datetime import datetime
+import json
+import os
 from pathlib import Path
-
-from xtts_api_server.modeldownloader import download_model,check_tts_version
-from xtts_api_server.torch_compat import torch_load_weights_only_false
-from xtts_api_server.voice_management import InvalidVoiceSampleError, filter_valid_voice_samples
+import socket
+import threading
+import time
+from typing import Any, AsyncIterator
+from uuid import uuid4
+import wave
 
 from loguru import logger
-from datetime import datetime
-from uuid import uuid4
-import os
-import threading
-import time 
-import re
-import json
-import socket
-import io
-import wave
 import numpy as np
 
-# Class to check tts settings
+from xtts_core import EngineConfig, SynthesisConfig, XttsEngine
+from xtts_core.backends.base import SynthesisResult
+from xtts_core.engine import float_to_pcm16, make_wav_header, save_wav
+from xtts_core.models import (
+    OFFICIAL_MODEL_VERSIONS,
+    ModelStore,
+    normalize_model_version,
+)
+from xtts_core.text import (
+    SUPPORTED_LANGUAGES,
+    clean_text as core_clean_text,
+    normalize_language,
+)
+from xtts_core.voices import (
+    InvalidVoiceSampleError,
+    VoiceRegistry,
+    get_wav_duration_seconds,
+    normalize_voice_id,
+    resolve_safe_path,
+    validate_wav_bytes,
+)
+
+
 class InvalidSettingsError(Exception):
-    pass
+    """Raised when invalid TTS settings or model names are supplied."""
 
-# List of supported language codes
-supported_languages = {
-    "ar":"Arabic",
-    "pt":"Brazilian Portuguese",
-    "zh-cn":"Chinese",
-    "cs":"Czech",
-    "nl":"Dutch",
-    "en":"English",
-    "fr":"French",
-    "de":"German",
-    "it":"Italian",
-    "pl":"Polish",
-    "ru":"Russian",
-    "es":"Spanish",
-    "tr":"Turkish",
-    "ja":"Japanese",
-    "ko":"Korean",
-    "hu":"Hungarian",
-    "hi":"Hindi"
+
+# Legacy-compatible language maps
+supported_languages: dict[str, str] = dict(SUPPORTED_LANGUAGES)
+reversed_supported_languages: dict[str, str] = {
+    name: code for code, name in supported_languages.items()
 }
 
-default_tts_settings = {
-    "temperature" : 0.75,
-    "length_penalty" : 1.0,
+default_tts_settings: dict[str, Any] = {
+    "temperature": 0.75,
+    "length_penalty": 1.0,
     "repetition_penalty": 5.0,
-    "top_k" : 50,
-    "top_p" : 0.85,
-    "speed" : 1,
-    "enable_text_splitting": True
+    "top_k": 50,
+    "top_p": 0.85,
+    "speed": 1.0,
+    "enable_text_splitting": True,
 }
 
-official_model_list = ["v2.0.0","v2.0.1","v2.0.2","v2.0.3","main"]
-official_model_list_v2 = ["2.0.0","2.0.1","2.0.2","2.0.3"]
+official_model_list: list[str] = list(OFFICIAL_MODEL_VERSIONS)
 
-reversed_supported_languages = {name: code for code, name in supported_languages.items()}
 
-class TTSWrapper:
-    def __init__(self,output_folder = "./output", speaker_folder="./speakers",model_folder="./xtts_folder",lowvram = False,model_source = "local",model_version = "2.0.2",device = "cuda",deepspeed = False,enable_cache_results = True):
+def _detect_cuda_available() -> bool:
+    try:
+        import torch
 
-        self.cuda = device # If the user has chosen what to use, we rewrite the value to the value we want to use
-        self.device = 'cpu' if lowvram else (self.cuda if torch.cuda.is_available() else "cpu")
-        self.lowvram = lowvram  # Store whether we want to run in low VRAM mode.
-
-        self.model = None
-        self.latents_cache = {} 
-        self._cache_lock = threading.Lock()
-
-        self.model_source = model_source
-        self.model_version = model_version
-        self.tts_settings = default_tts_settings.copy()
-        self.stream_chunk_size = 100
-
-        self.deepspeed = deepspeed
-
-        self.speaker_folder = speaker_folder
-        self.output_folder = output_folder
-        self.model_folder = model_folder
-
-        self.create_directories()
-        check_tts_version()
-
-        self.enable_cache_results = enable_cache_results
-        self.cache_file_path = os.path.join(output_folder, "cache.json")
-
-        self.is_official_model = True
-        
-        if self.enable_cache_results:
-            # Reset the contents of the cache file at each initialization.
-            with open(self.cache_file_path, 'w') as cache_file:
-                json.dump({}, cache_file)
-    # HELP FUNC
-    def isModelOfficial(self,model_version):
-        if model_version in official_model_list:
-            self.is_official_model = True
-            return True
+        return bool(torch.cuda.is_available())
+    except Exception:
         return False
 
-    def check_model_version_old_format(self,model_version):
-        if model_version in official_model_list_v2:
-            return "v"+model_version
-        return model_version
 
-    def get_models_list(self):
-        # Fetch all entries in the directory given by self.model_folder
-        entries = os.listdir(self.model_folder)
-        
-        # Filter out and return only directories
-        return [name for name in entries if os.path.isdir(os.path.join(self.model_folder, name))]
-        
+class TTSWrapper:
+    """Facade wrapping :class:`xtts_core.XttsEngine` with legacy API compatibility."""
 
-    def get_wav_header(self, channels:int=1, sample_rate:int=24000, width:int=2) -> bytes:
-        wav_buf = io.BytesIO()
-        with wave.open(wav_buf, "wb") as out:
-            out.setnchannels(channels)
-            out.setsampwidth(width)
-            out.setframerate(sample_rate)
-            out.writeframes(b"")
-        wav_buf.seek(0)
-        return wav_buf.read()
+    def __init__(
+        self,
+        output_folder: str = "./output",
+        speaker_folder: str = "./speakers",
+        model_folder: str = "./xtts_folder",
+        lowvram: bool = False,
+        model_source: str = "local",
+        model_version: str = "v2.0.2",
+        device: str = "cuda",
+        deepspeed: bool = False,
+        enable_cache_results: bool = True,
+        *,
+        backend: str = "coqui",
+        dtype: str = "auto",
+        engine: XttsEngine | None = None,
+    ) -> None:
+        self.cuda = device
+        self.lowvram = bool(lowvram)
+        self.device = "cpu" if self.lowvram else (device if _detect_cuda_available() or device == "cpu" else "cpu")
 
-    # CACHE FUNCS
-    def check_cache(self, text_params):
+        self.model_source = model_source
+        self.model_version = normalize_model_version(model_version)
+        self.tts_settings: dict[str, Any] = default_tts_settings.copy()
+        self.stream_chunk_size: int = 100
+        self.deepspeed = bool(deepspeed)
+
+        self.speaker_folder = str(speaker_folder)
+        self.output_folder = str(output_folder)
+        self.model_folder = str(model_folder)
+
+        self.latents_cache: dict[str, Any] = {}
+        self._cache_lock = threading.Lock()
+        self._custom_model: Any = None
+
+        self.create_directories()
+
+        self.engine_config = EngineConfig(
+            backend=backend,  # type: ignore[arg-type]
+            model_dir=Path(self.model_folder),
+            speakers_dir=Path(self.speaker_folder),
+            model_version=self.model_version,
+            device=device if device in {"auto", "cpu", "cuda", "mps"} or device.startswith("cuda:") else "auto",
+            dtype=dtype,  # type: ignore[arg-type]
+            lowvram=self.lowvram,
+            use_deepspeed=self.deepspeed,
+        )
+        self.engine: XttsEngine = engine or XttsEngine(self.engine_config)
+
+        self.enable_cache_results = bool(enable_cache_results)
+        self.cache_file_path = os.path.join(self.output_folder, "cache.json")
+        self.is_official_model = self.isModelOfficial(self.model_version)
+
+        if self.enable_cache_results:
+            with open(self.cache_file_path, "w", encoding="utf-8") as cache_file:
+                json.dump({}, cache_file)
+
+    @property
+    def model(self) -> Any:
+        if self._custom_model is not None:
+            return self._custom_model
+        return self.engine.backend if self.engine.is_loaded else None
+
+    @model.setter
+    def model(self, value: Any) -> None:
+        self._custom_model = value
+
+    @property
+    def model_store(self) -> ModelStore:
+        return self.engine.model_store
+
+    @property
+    def voice_registry(self) -> VoiceRegistry:
+        return self.engine.voice_registry
+
+    # --- Helper methods ---
+    def isModelOfficial(self, model_version: str) -> bool:
+        try:
+            is_off = self.model_store.is_official(model_version)
+        except ValueError:
+            is_off = False
+        if is_off:
+            self.is_official_model = True
+        return is_off
+
+    def check_model_version_old_format(self, model_version: str) -> str:
+        return normalize_model_version(model_version)
+
+    def get_models_list(self) -> list[str]:
+        return [info.name for info in self.model_store.list_models()]
+
+    def get_wav_header(self, channels: int = 1, sample_rate: int = 24000, width: int = 2) -> bytes:
+        return make_wav_header(channels=channels, sample_rate=sample_rate, sample_width=width)
+
+    def invalidate_voice_cache(self, voice_id: str | None = None) -> None:
+        if voice_id is not None:
+            self.latents_cache.pop(voice_id, None)
+        else:
+            self.latents_cache.clear()
+        self.engine.voice_cache.invalidate()
+
+    # --- Cache helpers ---
+    def check_cache(self, text_params: dict[str, Any]) -> str | None:
         if not self.enable_cache_results:
             return None
 
         with self._cache_lock:
             try:
-                with open(self.cache_file_path, 'r', encoding='utf-8') as cache_file:
+                with open(self.cache_file_path, "r", encoding="utf-8") as cache_file:
                     cache_data = json.load(cache_file)
 
                 for entry in cache_data.values():
                     if all(entry.get(key) == value for key, value in text_params.items()):
-                        return entry.get('file_name')
+                        return entry.get("file_name")
 
                 return None
-
             except (FileNotFoundError, json.JSONDecodeError):
                 return None
 
-    def update_cache(self, text_params, file_name):
+    def update_cache(self, text_params: dict[str, Any], file_name: str) -> None:
         if not self.enable_cache_results:
-            return None
+            return
         with self._cache_lock:
             try:
-                # Check if the file exists and its contents before updating.
                 if os.path.exists(self.cache_file_path) and os.path.getsize(self.cache_file_path) > 0:
-                    with open(self.cache_file_path, 'r', encoding='utf-8') as cache_file:
+                    with open(self.cache_file_path, "r", encoding="utf-8") as cache_file:
                         cache_data = json.load(cache_file)
                 else:
                     cache_data = {}
 
                 cache_key = f"{datetime.now().strftime('%Y%m%d%H%M%S')}_{uuid4().hex[:8]}"
-                cache_data[cache_key] = {**text_params, 'file_name': file_name}
+                cache_data[cache_key] = {**text_params, "file_name": file_name}
 
-                with open(self.cache_file_path, 'w', encoding='utf-8') as cache_file:
+                with open(self.cache_file_path, "w", encoding="utf-8") as cache_file:
                     json.dump(cache_data, cache_file)
 
                 logger.info("Cache updated successfully.")
-            except IOError as e:
-                logger.error(f"I/O error occurred while updating the cache: {e}")
-            except json.JSONDecodeError as e:
-                logger.error(f"JSON decode error occurred while updating the cache: {e}")
-            
-    # LOAD FUNCS
-    def load_model(self,load=True):
-        if self.model_source == "api":
-            with torch_load_weights_only_false():
-                self.model = TTS("tts_models/multilingual/multi-dataset/xtts_v2")
+            except (OSError, json.JSONDecodeError) as exc:
+                logger.error(f"Error occurred while updating cache: {exc}")
 
-        if self.model_source == "apiManual":
-            this_dir = Path(self.model_folder)
+    # --- Model lifecycle ---
+    def load_model(self, load: bool = True) -> None:
+        del load
+        self.load_local_model()
+        if not self.lowvram:
+            logger.info("Pre-creating latents for all current speakers")
+            self.create_latents_for_all()
+        logger.info("Model successfully loaded")
 
-            if self.isModelOfficial(self.model_version):
-              download_model(this_dir,self.model_version)
+    def load_local_model(self, load: bool = True) -> None:
+        del load
+        self.engine.load(self.model_version)
 
-            config_path = this_dir / f'{self.model_version}' / 'config.json'
-            checkpoint_dir = this_dir / f'{self.model_version}'
-
-            with torch_load_weights_only_false():
-                self.model = TTS(model_path=checkpoint_dir,config_path=config_path).to(self.device)
-
-        if self.model_source != "api" and self.model_source != "apiManual":
-           is_official_model = False
- 
-           self.load_local_model(load = is_official_model)
-           if self.lowvram == False:
-             # Due to the fact that we create latents on the cpu and load them from the cuda we get an error
-             logger.info("Pre-create latents for all current speakers")
-             self.create_latents_for_all() 
-          
-        logger.info("Model successfully loaded ")
-    
-    def load_local_model(self,load=True):
-        this_model_dir = Path(self.model_folder)
-
-        if self.isModelOfficial(self.model_version):
-            download_model(this_model_dir,self.model_version)
-            this_model_dir = this_model_dir
-
-        config = XttsConfig()
-        config_path = this_model_dir /  f'{self.model_version}' / 'config.json'
-        checkpoint_dir = this_model_dir / f'{self.model_version}'
-
-        config.load_json(str(config_path))
-        
-        self.model = Xtts.init_from_config(config)
-        with torch_load_weights_only_false():
-            self.model.load_checkpoint(config,use_deepspeed=self.deepspeed, checkpoint_dir=str(checkpoint_dir))
-        self.model.to(self.device)
-
-    def switch_model(self,model_name):
-
+    def switch_model(self, model_name: str) -> None:
+        normalized = self.check_model_version_old_format(model_name)
         model_list = self.get_models_list()
-        # Check to see if the same name is selected
-        if(model_name == self.model_version):
+
+        if normalized == self.model_version:
             raise InvalidSettingsError("The model with this name is already loaded in memory")
-        
-        # Check if the model is in the list at all
-        if(model_name not in model_list):
-            raise InvalidSettingsError(f"A model with `{model_name}` name is not in the models folder, the current available models: {model_list}")
 
-        # Clear gpu cache from old model
-        self.model = None
-        self.latents_cache.clear()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        logger.info("Model successfully unloaded from memory")
-        
-        # Start load model
-        logger.info(f"Start loading {model_name} model")
-        self.model_version = model_name
-        if self.model_source == "local":
-          self.load_local_model()
-        else:
-          self.load_model()
-          
-        logger.info(f"Model successfully loaded")
-
-    # LOWVRAM FUNCS
-    def switch_model_device(self):
-        # We check for lowram and the existence of cuda
-        if self.lowvram and torch.cuda.is_available() and self.cuda != "cpu":
-            with torch.no_grad():
-                if self.device == self.cuda:
-                    self.device = "cpu"
-                else:
-                    self.device = self.cuda
-
-                self.model.to(self.device)
-
-            if self.device == 'cpu':
-                # Clearing the cache to free up VRAM
-                torch.cuda.empty_cache()
-
-    # SPEAKER FUNCS
-    def get_wav_duration_seconds(self, speaker_wav):
-        waveform, sample_rate = torchaudio.load(speaker_wav)
-        if sample_rate <= 0 or waveform.numel() == 0 or not torch.isfinite(waveform).all():
-            raise ValueError("audio contains no valid samples")
-        return waveform.shape[-1] / sample_rate
-
-    def get_or_create_latents(self, speaker_name, speaker_wav):
-        if speaker_name not in self.latents_cache:
-            sample_paths = speaker_wav if isinstance(speaker_wav, list) else [speaker_wav]
-            valid_paths, rejected_paths = filter_valid_voice_samples(
-                sample_paths,
-                self.get_wav_duration_seconds,
+        if normalized not in model_list:
+            raise InvalidSettingsError(
+                f"A model with `{model_name}` name is not in the models folder, "
+                f"the current available models: {model_list}"
             )
 
-            for rejected_path, reason in rejected_paths:
-                logger.warning(
-                    f"Rejected XTTS speaker sample '{rejected_path}' for '{speaker_name}': {reason}"
-                )
+        logger.info(f"Switching model from {self.model_version} to {normalized}")
+        self.invalidate_voice_cache()
+        self.model_version = normalized
+        self.engine.config.model_version = normalized
+        self.engine.switch_model(normalized)
+        logger.info(f"Model {normalized} successfully loaded")
 
-            if not valid_paths:
-                raise InvalidVoiceSampleError(
-                    f"Speaker '{speaker_name}' has no XTTS-compatible WAV samples."
-                )
-
-            resolved_wav = valid_paths if isinstance(speaker_wav, list) else valid_paths[0]
-            logger.info(f"creating latents for {speaker_name}: {resolved_wav}")
-            try:
-                gpt_cond_latent, speaker_embedding = self.model.get_conditioning_latents(resolved_wav)
-            except Exception as exc:
-                raise InvalidVoiceSampleError(
-                    f"Speaker '{speaker_name}' has no XTTS-compatible WAV samples."
-                ) from exc
-            self.latents_cache[speaker_name] = (gpt_cond_latent, speaker_embedding)
-        return self.latents_cache[speaker_name]
-
-    def create_latents_for_all(self):
+    # --- Speaker & directory helpers ---
+    def create_latents_for_all(self) -> None:
+        if not self.engine.is_loaded:
+            return
         speakers_list = self._get_speakers()
         created_count = 0
         skipped_count = 0
-
         for speaker in speakers_list:
             try:
-                self.get_or_create_latents(speaker['speaker_name'],speaker['speaker_wav'])
+                latents = self.engine.get_latents(speaker["speaker_wav"])
+                self.latents_cache[speaker["speaker_name"]] = latents
                 created_count += 1
-            except InvalidVoiceSampleError as exc:
+            except (InvalidVoiceSampleError, FileNotFoundError, ValueError) as exc:
                 skipped_count += 1
                 logger.warning(f"Skipping XTTS speaker during startup: {exc}")
-
         logger.info(
             f"Latents created for {created_count} speakers; skipped {skipped_count} invalid speakers."
         )
 
-    # DIRICTORIES FUNCS
-    def create_directories(self):
-        directories = [self.output_folder, self.speaker_folder,self.model_folder]
-
-        for sanctuary in directories:
-            # List of folders to be checked for existence
-            absolute_path = os.path.abspath(os.path.normpath(sanctuary))
-
+    def create_directories(self) -> None:
+        for directory in (self.output_folder, self.speaker_folder, self.model_folder):
+            absolute_path = os.path.abspath(os.path.normpath(directory))
             if not os.path.exists(absolute_path):
-                # If the folder does not exist, create it
-                os.makedirs(absolute_path)
+                os.makedirs(absolute_path, exist_ok=True)
                 logger.info(f"Folder in the path {absolute_path} has been created")
 
-    def set_speaker_folder(self, folder):
+    def set_speaker_folder(self, folder: str) -> None:
         if os.path.exists(folder) and os.path.isdir(folder):
             self.speaker_folder = folder
+            self.engine.config.speakers_dir = Path(folder)
+            self.engine.voice_registry = VoiceRegistry(folder)
+            self.invalidate_voice_cache()
             self.create_directories()
             logger.info(f"Speaker folder is set to {folder}")
         else:
             raise ValueError("Provided path is not a valid directory")
 
-    def set_out_folder(self, folder):
+    def set_out_folder(self, folder: str) -> None:
         if os.path.exists(folder) and os.path.isdir(folder):
             self.output_folder = folder
+            self.cache_file_path = os.path.join(self.output_folder, "cache.json")
             self.create_directories()
             logger.info(f"Output folder is set to {folder}")
         else:
             raise ValueError("Provided path is not a valid directory")
 
-    def set_tts_settings(self, temperature, speed, length_penalty,
-                         repetition_penalty, top_p, top_k, enable_text_splitting, stream_chunk_size):
-        # Validate each parameter and raise an exception if any checks fail.
-        
-        # Check temperature
+    def set_tts_settings(
+        self,
+        temperature: float,
+        speed: float,
+        length_penalty: float,
+        repetition_penalty: float,
+        top_p: float,
+        top_k: int,
+        enable_text_splitting: bool,
+        stream_chunk_size: int,
+    ) -> None:
         if not (0.01 <= temperature <= 1):
             raise InvalidSettingsError("Temperature must be between 0.01 and 1.")
-        
-        # Check speed
         if not (0.2 <= speed <= 2):
             raise InvalidSettingsError("Speed must be between 0.2 and 2.")
-        
-        # Check length_penalty (no explicit range specified)
-        if not isinstance(length_penalty, float):
+        if not isinstance(length_penalty, (float, int)):
             raise InvalidSettingsError("Length penalty must be a floating point number.")
-        
-        # Check repetition_penalty
         if not (0.1 <= repetition_penalty <= 10.0):
             raise InvalidSettingsError("Repetition penalty must be between 0.1 and 10.0.")
-        
-        # Check top_p
         if not (0.01 <= top_p <= 1):
             raise InvalidSettingsError("Top_p must be between 0.01 and 1 and must be a float.")
-        
-        # Check top_k
         if not (1 <= top_k <= 100):
             raise InvalidSettingsError("Top_k must be an integer between 1 and 100.")
-
-        # Check stream_chunk_size
         if not (20 <= stream_chunk_size <= 400):
             raise InvalidSettingsError("Stream chunk size must be an integer between 20 and 400.")
-        
-        # Check enable_text_splitting
         if not isinstance(enable_text_splitting, bool):
             raise InvalidSettingsError("Enable text splitting must be either True or False.")
-        
-        # All validations passed - proceed to apply settings.
+
         self.tts_settings = {
-            "temperature": temperature,
-            "speed": speed,
-            "length_penalty": length_penalty,
-            "repetition_penalty": repetition_penalty,
-            "top_p": top_p,
-            "top_k": top_k,
+            "temperature": float(temperature),
+            "speed": float(speed),
+            "length_penalty": float(length_penalty),
+            "repetition_penalty": float(repetition_penalty),
+            "top_p": float(top_p),
+            "top_k": int(top_k),
             "enable_text_splitting": enable_text_splitting,
         }
+        self.stream_chunk_size = int(stream_chunk_size)
 
-        self.stream_chunk_size = stream_chunk_size
+    def build_synthesis_config(
+        self,
+        language: str,
+        overrides: dict[str, Any] | None = None,
+    ) -> SynthesisConfig:
+        params: dict[str, Any] = {
+            "language": normalize_language(language),
+            "temperature": self.tts_settings["temperature"],
+            "length_penalty": max(0.01, float(self.tts_settings["length_penalty"])),
+            "repetition_penalty": max(1.0, float(self.tts_settings["repetition_penalty"])),
+            "top_k": int(self.tts_settings["top_k"]),
+            "top_p": float(self.tts_settings["top_p"]),
+            "speed": float(self.tts_settings["speed"]),
+            "enable_text_splitting": bool(self.tts_settings["enable_text_splitting"]),
+            "stream_chunk_size": int(self.stream_chunk_size),
+        }
+        if overrides:
+            for key, value in overrides.items():
+                if value is not None and key in SynthesisConfig.model_fields:
+                    params[key] = value
+        return SynthesisConfig(**params)
 
-        print("Successfully updated TTS settings.")
+    # --- Speaker listing ---
+    def get_wav_files(self, directory: str | Path) -> list[str]:
+        return sorted(f for f in os.listdir(directory) if f.lower().endswith(".wav"))
 
-    # GET FUNCS
-    def get_wav_files(self, directory):
-        """ Finds all the wav files in a directory. """
-        wav_files = [f for f in os.listdir(directory) if f.endswith('.wav')]
-        return wav_files
-
-    def _get_speakers(self):
-        """
-        Gets info on all the speakers.
-
-        Returns a list of {speaker_name,speaker_wav,preview} dicts
-        """
-        speakers = []
-        for f in os.listdir(self.speaker_folder):
-            full_path = os.path.join(self.speaker_folder,f)
+    def _get_speakers(self) -> list[dict[str, Any]]:
+        speakers: list[dict[str, Any]] = []
+        if not os.path.isdir(self.speaker_folder):
+            return speakers
+        for entry in sorted(os.listdir(self.speaker_folder)):
+            full_path = os.path.join(self.speaker_folder, entry)
             if os.path.isdir(full_path):
-                # multi-sample voice
-                subdir_files = self.get_wav_files(full_path) 
-                if len(subdir_files) == 0:
-                    # no wav files in directory
+                subdir_files = self.get_wav_files(full_path)
+                if not subdir_files:
                     continue
-
-                speaker_name = f
-                speaker_wav = [os.path.join(self.speaker_folder,f,s) for s in subdir_files]
-                # use the first file found as the preview
-                preview = os.path.join(f,subdir_files[0])
-                speakers.append({
-                        'speaker_name': speaker_name,
-                        'speaker_wav': speaker_wav,
-                        'preview': preview
-                        })
-
-            elif f.endswith('.wav'):
-                speaker_name = os.path.splitext(f)[0]
-                speaker_wav = full_path 
-                preview = f
-                speakers.append({
-                        'speaker_name': speaker_name,
-                        'speaker_wav': speaker_wav,
-                        'preview': preview
-                        })
+                speakers.append(
+                    {
+                        "speaker_name": entry,
+                        "speaker_wav": [os.path.join(self.speaker_folder, entry, s) for s in subdir_files],
+                        "preview": os.path.join(entry, subdir_files[0]),
+                    }
+                )
+            elif entry.lower().endswith(".wav"):
+                speaker_name = os.path.splitext(entry)[0]
+                speakers.append(
+                    {
+                        "speaker_name": speaker_name,
+                        "speaker_wav": full_path,
+                        "preview": entry,
+                    }
+                )
         return speakers
 
-    def get_speakers(self):
-        """ Gets available speakers """
-        speakers = [ s['speaker_name'] for s in self._get_speakers() ] 
-        return speakers
+    def get_speakers(self) -> list[str]:
+        return [s["speaker_name"] for s in self._get_speakers()]
 
-    def get_local_ip(self):
-      try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(('10.255.255.255', 1))
-            IP = s.getsockname()[0] 
-      except Exception as e:
-        print(f"Failed to obtain a local IP: {e}")
-        return None
-      return IP
+    def get_local_ip(self) -> str | None:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect(("10.255.255.255", 1))
+                return sock.getsockname()[0]
+        except Exception as exc:
+            logger.debug(f"Failed to obtain local IP: {exc}")
+            return None
 
-    # Special format for SillyTavern
-    def get_speakers_special(self):
-        BASE_URL = os.getenv('BASE_URL', 'http://127.0.0.1:8020')
-        if BASE_URL and not BASE_URL.startswith(("http://", "https://")):
-            BASE_URL = f"http://{BASE_URL}"
-        BASE_HOST = os.getenv('BASE_HOST', '127.0.0.1')
-        BASE_PORT = os.getenv('BASE_PORT', '8020')
-        TUNNEL_URL = os.getenv('TUNNEL_URL', '').rstrip('/')
+    def get_speakers_special(self) -> list[dict[str, str]]:
+        base_url = os.getenv("BASE_URL", "http://127.0.0.1:8020")
+        if base_url and not base_url.startswith(("http://", "https://")):
+            base_url = f"http://{base_url}"
+        base_host = os.getenv("BASE_HOST", "127.0.0.1")
+        base_port = os.getenv("BASE_PORT", "8020")
+        tunnel_url = os.getenv("TUNNEL_URL", "").rstrip("/")
 
-        is_local_host = BASE_HOST in ('127.0.0.1', 'localhost')
-
-        if TUNNEL_URL == "" and not is_local_host:
+        is_local_host = base_host in ("127.0.0.1", "localhost")
+        if tunnel_url == "" and not is_local_host:
             local_ip = self.get_local_ip() or "127.0.0.1"
-            TUNNEL_URL = f"http://{local_ip}:{BASE_PORT}"
-        speakers_special = []
+            tunnel_url = f"http://{local_ip}:{base_port}"
 
-        speakers = self._get_speakers()
-        prefix = TUNNEL_URL if TUNNEL_URL else BASE_URL.rstrip('/')
-
-        for speaker in speakers:
-            preview_rel = speaker['preview'].replace('\\', '/')
-            preview_url = f"{prefix}/sample/{preview_rel}"
-
-            speaker_special = {
-                    'name': speaker['speaker_name'],
-                    'voice_id': speaker['speaker_name'],
-                    'preview_url': preview_url
-            }
-            speakers_special.append(speaker_special)
-
+        prefix = tunnel_url if tunnel_url else base_url.rstrip("/")
+        speakers_special: list[dict[str, str]] = []
+        for speaker in self._get_speakers():
+            preview_rel = speaker["preview"].replace("\\", "/")
+            speakers_special.append(
+                {
+                    "name": speaker["speaker_name"],
+                    "voice_id": speaker["speaker_name"],
+                    "preview_url": f"{prefix}/sample/{preview_rel}",
+                }
+            )
         return speakers_special
 
-
-    def list_languages(self):
+    def list_languages(self) -> dict[str, str]:
         return reversed_supported_languages
 
-    # GENERATION FUNCS
-    def clean_text(self,text):
-        # Remove asterisks and line breaks
-        text = re.sub(r'[\*\r\n]', '', text)
-        # Replace double quotes with single quotes and correct punctuation around quotes
-        text = re.sub(r'"\s?(.*?)\s?"', r"'\1'", text)
-        return text
+    def get_speaker_wav(self, speaker_name_or_path: str) -> str | list[str]:
+        if speaker_name_or_path.lower().endswith(".wav"):
+            if os.path.isabs(speaker_name_or_path):
+                return speaker_name_or_path
+            resolved = resolve_safe_path(self.speaker_folder, speaker_name_or_path)
+            if not resolved.is_file():
+                raise ValueError(f"Speaker {speaker_name_or_path} not found.")
+            return str(resolved)
 
-    async def stream_generation(self,text,speaker_name,speaker_wav,language,output_file):
-        # Log time
-        generate_start_time = time.time()  # Record the start time of loading the model
+        voice_id = normalize_voice_id(speaker_name_or_path)
+        full_path = resolve_safe_path(self.speaker_folder, voice_id)
+        wav_file = resolve_safe_path(self.speaker_folder, f"{voice_id}.wav")
+        if full_path.is_dir():
+            wavs = [str(full_path / wav) for wav in self.get_wav_files(full_path)]
+            if not wavs:
+                raise ValueError(f"no wav files found in {full_path}")
+            return wavs
+        if wav_file.is_file():
+            return str(wav_file)
+        raise ValueError(f"Speaker {speaker_name_or_path} not found.")
 
-        gpt_cond_latent, speaker_embedding = self.get_or_create_latents(speaker_name, speaker_wav)
-        file_chunks = []
+    # --- Text & Generation ---
+    def clean_text(self, text: str) -> str:
+        return core_clean_text(text)
 
-        chunks = self.model.inference_stream(
-            text,
-            language,
-            speaker_embedding=speaker_embedding,
-            gpt_cond_latent=gpt_cond_latent,
-            **self.tts_settings, # Expands the object with the settings and applies them for generation
-            stream_chunk_size=self.stream_chunk_size,
+    def synthesize_wav(
+        self,
+        text: str,
+        speaker_name_or_path: str,
+        config: SynthesisConfig,
+        output_path: str | Path,
+    ) -> SynthesisResult:
+        speaker_wav = self.get_speaker_wav(speaker_name_or_path)
+        return self.engine.synthesize(
+            text=text,
+            speaker=speaker_wav,
+            config=config,
+            output_path=output_path,
         )
-        
-        for chunk in chunks:
-            if isinstance(chunk, list):
-                chunk = torch.cat(chunk, dim=0)
-            file_chunks.append(chunk)
-            chunk = chunk.cpu().numpy()
-            chunk = chunk[None, : int(chunk.shape[0])]
-            chunk = np.clip(chunk, -1, 1)
-            chunk = (chunk * 32767).astype(np.int16)
-            yield chunk.tobytes()
 
-        if len(file_chunks) > 0:
-            wav = torch.cat(file_chunks, dim=0)
-            torchaudio.save(output_file, wav.cpu().squeeze().unsqueeze(0), 24000)
+    async def stream_wav_bytes(
+        self,
+        text: str,
+        speaker_name_or_path: str,
+        config: SynthesisConfig,
+        *,
+        include_wav_header: bool = True,
+    ) -> AsyncIterator[bytes]:
+        speaker_wav = self.get_speaker_wav(speaker_name_or_path)
+        async for chunk in self.engine.astream_pcm16(
+            text=text,
+            speaker=speaker_wav,
+            config=config,
+            include_wav_header=include_wav_header,
+        ):
+            yield chunk
+
+    async def stream_generation(
+        self,
+        text: str,
+        speaker_name: str,
+        speaker_wav: str | list[str],
+        language: str,
+        output_file: str,
+    ) -> AsyncIterator[bytes]:
+        del speaker_name
+        start_time = time.time()
+        cfg = self.build_synthesis_config(language)
+        file_chunks: list[np.ndarray] = []
+
+        async for chunk in self.engine.astream(text, speaker_wav, config=cfg):
+            arr = np.asarray(chunk, dtype=np.float32).reshape(-1)
+            file_chunks.append(arr)
+            yield float_to_pcm16(arr)
+
+        if file_chunks:
+            full_wav = np.concatenate(file_chunks, axis=0)
+            save_wav(output_file, full_wav, sample_rate=cfg.sample_rate)
         else:
             logger.warning("No audio generated.")
 
-        generate_end_time = time.time()  # Record the time to generate TTS
-        generate_elapsed_time = generate_end_time - generate_start_time
+        logger.info(f"Processing time: {time.time() - start_time:.2f} seconds.")
 
-        logger.info(f"Processing time: {generate_elapsed_time:.2f} seconds.")
+    def local_generation(
+        self,
+        text: str,
+        speaker_name: str,
+        speaker_wav: str | list[str],
+        language: str,
+        output_file: str,
+    ) -> None:
+        del speaker_name
+        start_time = time.time()
+        cfg = self.build_synthesis_config(language)
+        self.engine.synthesize(text, speaker_wav, config=cfg, output_path=output_file)
+        logger.info(f"Processing time: {time.time() - start_time:.2f} seconds.")
 
-    def local_generation(self,text,speaker_name,speaker_wav,language,output_file):
-        # Log time
-        generate_start_time = time.time()  # Record the start time of loading the model
-
-        gpt_cond_latent, speaker_embedding = self.get_or_create_latents(speaker_name, speaker_wav)
-
-        out = self.model.inference(
-            text,
-            language,
-            gpt_cond_latent=gpt_cond_latent,
-            speaker_embedding=speaker_embedding,
-            **self.tts_settings, # Expands the object with the settings and applies them for generation
-        )
-
-        torchaudio.save(output_file, torch.tensor(out["wav"]).unsqueeze(0), 24000)
-
-        generate_end_time = time.time()  # Record the time to generate TTS
-        generate_elapsed_time = generate_end_time - generate_start_time
-
-        logger.info(f"Processing time: {generate_elapsed_time:.2f} seconds.")
-
-    def api_generation(self,text,speaker_wav,language,output_file):
-        self.model.tts_to_file(
-                text=text,
-                speaker_wav=speaker_wav,
-                language=language,
-                file_path=output_file,
-        )
-
-    def get_speaker_wav(self, speaker_name_or_path):
-        """ Gets the speaker_wav(s) for a given speaker name. """
-        if speaker_name_or_path.endswith('.wav'):
-            # it's a file name
-            if os.path.isabs(speaker_name_or_path):
-                # absolute path; nothing to do
-                speaker_wav = speaker_name_or_path
-            else:
-                # make it a full path
-                speaker_wav = os.path.join(self.speaker_folder, speaker_name_or_path)
-        else:
-            # it's a speaker name
-            full_path = os.path.join(self.speaker_folder, speaker_name_or_path) 
-            wav_file = f"{full_path}.wav"
-            if os.path.isdir(full_path):
-                # multi-sample speaker
-                speaker_wav = [ os.path.join(full_path,wav) for wav in self.get_wav_files(full_path) ]
-                if len(speaker_wav) == 0:
-                    raise ValueError(f"no wav files found in {full_path}")
-            elif os.path.isfile(wav_file):
-                speaker_wav = wav_file
-            else:
-                raise ValueError(f"Speaker {speaker_name_or_path} not found.")
-
-        return speaker_wav
-
-
-    # MAIN FUNC
-    async def _stream_cached_wav(self, wav_path: str, chunk_frames: int = 4096):
+    async def _stream_cached_wav(self, wav_path: str, chunk_frames: int = 4096) -> AsyncIterator[bytes]:
         with wave.open(wav_path, "rb") as wav_file:
             while True:
                 data = wav_file.readframes(chunk_frames)
@@ -601,85 +531,112 @@ class TTSWrapper:
                     break
                 yield data
 
-    def process_tts_to_file(self, text, speaker_name_or_path, language, file_name_or_path="out.wav", stream=False, allow_text_file=False):
+    def process_tts_to_file(
+        self,
+        text: str,
+        speaker_name_or_path: str,
+        language: str,
+        file_name_or_path: str = "out.wav",
+        stream: bool = False,
+        allow_text_file: bool = False,
+    ) -> str | AsyncIterator[bytes]:
         # 'text' is synthesized literally unless a local caller explicitly opts in with
         # allow_text_file=True; HTTP routes must never opt in.
+        speaker_wav = self.get_speaker_wav(speaker_name_or_path)
+        if os.path.isabs(file_name_or_path):
+            output_file = file_name_or_path
+        else:
+            output_file = os.path.join(self.output_folder, file_name_or_path)
+
+        if allow_text_file and os.path.isfile(text) and text.lower().endswith(".txt"):
+            with open(text, "r", encoding="utf-8") as handle:
+                text = handle.read()
+
+        if self.enable_cache_results:
+            timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+            base_name = os.path.basename(file_name_or_path)
+            output_file = os.path.join(
+                self.output_folder,
+                f"{timestamp}_{uuid4().hex[:8]}_cache_{base_name}",
+            )
+
+        clear_text = self.clean_text(text)
+        text_params = {
+            "text": clear_text,
+            "speaker_name_or_path": speaker_name_or_path,
+            "language": language,
+        }
+
+        cached_result = self.check_cache(text_params)
+        if cached_result is not None and os.path.isfile(cached_result):
+            logger.info("Using cached result.")
+            if stream:
+                return self._stream_cached_wav(cached_result)
+            return cached_result
+
+        if stream:
+
+            async def stream_fn() -> AsyncIterator[bytes]:
+                async for chunk in self.stream_generation(
+                    clear_text,
+                    speaker_name_or_path,
+                    speaker_wav,
+                    language,
+                    output_file,
+                ):
+                    yield chunk
+                if self.enable_cache_results:
+                    self.update_cache(text_params, output_file)
+                elif os.path.isfile(output_file):
+                    try:
+                        os.unlink(output_file)
+                    except OSError:
+                        pass
+
+            return stream_fn()
+
+        self.local_generation(clear_text, speaker_name_or_path, speaker_wav, language, output_file)
+        self.update_cache(text_params, output_file)
+        return output_file
+
+    # --- Telemetry helper for /api/v2/health ---
+    def get_gpu_info(self) -> dict[str, Any]:
         try:
-            speaker_wav = self.get_speaker_wav(speaker_name_or_path)
-            # Determine output path based on whether a full path or a file name was provided
-            if os.path.isabs(file_name_or_path):
-                # An absolute path was provided by user; use as is.
-                output_file = file_name_or_path
-            else:
-                # Only a filename was provided; prepend with output folder.
-                output_file = os.path.join(self.output_folder, file_name_or_path)
+            import torch
 
-            # Opt-in only: read 'text' as a path to a '.txt' file.
-            if allow_text_file and os.path.isfile(text) and text.lower().endswith('.txt'):
-                with open(text, 'r', encoding='utf-8') as f:
-                    text = f.read()
-
-            # Generate unique name for cached result
-            if self.enable_cache_results:
-                timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-                base_name = os.path.basename(file_name_or_path)
-                file_name_or_path = f"{timestamp}_{uuid4().hex[:8]}_cache_{base_name}"
-                output_file = os.path.join(self.output_folder, file_name_or_path)
-
-            # Replace double quotes with single, asterisks, carriage returns, and line feeds
-            clear_text = self.clean_text(text)
-
-            # Generate a dictionary of the parameters to use for caching.
-            text_params = {
-              'text': clear_text,
-              'speaker_name_or_path': speaker_name_or_path,
-              'language': language
-            }
-
-            # Check if results are already cached.
-            cached_result = self.check_cache(text_params)
-
-            if cached_result is not None and os.path.isfile(cached_result):
-                logger.info("Using cached result.")
-                if stream:
-                    return self._stream_cached_wav(cached_result)
-                return cached_result  # Return the path to the cached result.
-
-            self.switch_model_device() # Load to CUDA if lowram ON
-
-            # Define generation if model via api or locally
-            if self.model_source == "local":
-                if stream:
-                    async def stream_fn():
-                        try:
-                            async for chunk in self.stream_generation(clear_text,speaker_name_or_path,speaker_wav,language,output_file):
-                                yield chunk
-                            if self.enable_cache_results:
-                                self.update_cache(text_params,output_file)
-                            elif os.path.isfile(output_file):
-                                try:
-                                    os.unlink(output_file)
-                                except OSError:
-                                    pass
-                        finally:
-                            self.switch_model_device()
-                    return stream_fn()
-                else:
-                    self.local_generation(clear_text,speaker_name_or_path,speaker_wav,language,output_file)
-            else:
-                self.api_generation(clear_text,speaker_wav,language,output_file)
-            
-            self.switch_model_device() # Unload to CPU if lowram ON
-
-            # After generation completes successfully...
-            self.update_cache(text_params,output_file)
-            return output_file
-
-        except Exception as e:
-            raise e  # Propagate exceptions for endpoint handling.
-
-        
+            if torch.cuda.is_available():
+                idx = torch.cuda.current_device()
+                props = torch.cuda.get_device_properties(idx)
+                total_gb = round(props.total_memory / (1024**3), 2)
+                used_gb = round(torch.cuda.memory_allocated(idx) / (1024**3), 2)
+                return {
+                    "available": True,
+                    "name": props.name,
+                    "vram_used_gb": used_gb,
+                    "vram_total_gb": total_gb,
+                    "cuda_version": getattr(torch.version, "cuda", None),
+                }
+        except Exception:
+            pass
+        return {
+            "available": False,
+            "name": "CPU",
+            "vram_used_gb": 0.0,
+            "vram_total_gb": 0.0,
+            "cuda_version": None,
+        }
 
 
-
-        
+__all__ = [
+    "InvalidSettingsError",
+    "InvalidVoiceSampleError",
+    "TTSWrapper",
+    "default_tts_settings",
+    "get_wav_duration_seconds",
+    "normalize_voice_id",
+    "official_model_list",
+    "resolve_safe_path",
+    "reversed_supported_languages",
+    "supported_languages",
+    "validate_wav_bytes",
+]

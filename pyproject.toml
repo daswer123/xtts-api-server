@@ -4,11 +4,11 @@ build-backend = "hatchling.build"
 
 [project]
 name = "xtts-api-server"
-version = "0.10.0"
+version = "1.0.0"
 authors = [
   { name="daswer123", email="daswerq123@gmail.com" },
 ]
-description = "A FastAPI server to host Coqui XTTSv2 for SillyTavern, OpenWebUI, and custom apps"
+description = "A FastAPI server powered by xtts-core for SillyTavern, OpenWebUI, XTTS Studio, and custom apps"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
@@ -22,30 +22,15 @@ classifiers = [
 ]
 
 dependencies = [
+  "xtts-core>=0.1.0",
   "fastapi>=0.104.1",
   "uvicorn>=0.24.0",
   "python-multipart>=0.0.9",
   "pydantic>=2.0.0",
-  "requests>=2.31.0",
-  "packaging>=23.0",
   "loguru>=0.7.0",
-  "pydub>=0.25.1",
-  "python-dotenv>=1.0.0",
-  "tqdm>=4.66.0",
-  "numpy>=1.24.0",
-  "torch>=2.1.0",
-  "torchaudio>=2.1.0",
-  "cutlet>=0.3.0",
-  "fugashi[unidic-lite]>=1.3.0",
-  "coqui-tts[languages]>=0.25.0",
 ]
 
 [project.optional-dependencies]
-stream = [
-  "PyAudio>=0.2.14",
-  "pyttsx3>=2.90",
-  "stream2sentence>=0.2.2",
-]
 dev = [
   "pytest>=8.0.0",
   "httpx>=0.27.0",

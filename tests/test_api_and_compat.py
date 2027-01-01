@@ -1,12 +1,20 @@
+"""Legacy API compatibility tests backed by xtts-core XttsEngine with a mock backend."""
+
+from __future__ import annotations
+
 import io
-import os
+from pathlib import Path
 import sys
 import types
-import wave
-from pathlib import Path
+from typing import Iterator, Sequence
 from unittest import mock
+import wave
 
+import numpy as np
 import pytest
+
+from xtts_core.backends.base import SynthesisResult, VoiceLatents
+from xtts_core.config import SynthesisConfig
 
 
 def _make_wav_bytes(duration_sec: float = 0.5, sample_rate: int = 24000) -> bytes:
@@ -16,54 +24,63 @@ def _make_wav_bytes(duration_sec: float = 0.5, sample_rate: int = 24000) -> byte
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
-        wf.writeframes(b"\x00\x00" * n_frames)
+        wf.writeframes(b"\x10\x00" * n_frames)
     return buf.getvalue()
 
 
-def _install_heavy_module_stubs():
-    """Install minimal stubs for torch/torchaudio/TTS when running in a lightweight CPU test env."""
-    if "torch" not in sys.modules:
-        torch_mod = types.ModuleType("torch")
-        torch_mod.cuda = types.SimpleNamespace(
-            is_available=lambda: False,
-            empty_cache=lambda: None,
-        )
-        torch_mod.serialization = types.SimpleNamespace(add_safe_globals=lambda items: None)
+class FakeBackend:
+    """Lightweight in-memory TTSBackend implementing the xtts-core protocol."""
 
-        def _fake_load(path, weights_only=True, **kwargs):
-            return {"path": path, "weights_only": weights_only}
+    name = "fake"
 
-        torch_mod.load = _fake_load
-        sys.modules["torch"] = torch_mod
+    def __init__(self, generated_texts: list[str]) -> None:
+        self.is_loaded = True
+        self.model_id: str | None = "v2.0.2"
+        self.device = "cpu"
+        self.generated_texts = generated_texts
 
-    if "torchaudio" not in sys.modules:
-        ta_mod = types.ModuleType("torchaudio")
-        ta_mod.save = lambda *a, **k: None
-        ta_mod.load = lambda *a, **k: (None, 24000)
-        sys.modules["torchaudio"] = ta_mod
+    def load(self, model_dir: Path, *, model_id: str) -> None:
+        self.is_loaded = True
+        self.model_id = model_id
 
-    if "TTS" not in sys.modules:
-        tts_pkg = types.ModuleType("TTS")
-        tts_api = types.ModuleType("TTS.api")
-        tts_api.TTS = object
-        tts_tts = types.ModuleType("TTS.tts")
-        tts_configs = types.ModuleType("TTS.tts.configs")
-        tts_xtts_cfg = types.ModuleType("TTS.tts.configs.xtts_config")
-        tts_xtts_cfg.XttsConfig = object
-        tts_models = types.ModuleType("TTS.tts.models")
-        tts_xtts_mod = types.ModuleType("TTS.tts.models.xtts")
-        tts_xtts_mod.Xtts = object
+    def unload(self) -> None:
+        self.is_loaded = False
+        self.model_id = None
 
-        sys.modules["TTS"] = tts_pkg
-        sys.modules["TTS.api"] = tts_api
-        sys.modules["TTS.tts"] = tts_tts
-        sys.modules["TTS.tts.configs"] = tts_configs
-        sys.modules["TTS.tts.configs.xtts_config"] = tts_xtts_cfg
-        sys.modules["TTS.tts.models"] = tts_models
-        sys.modules["TTS.tts.models.xtts"] = tts_xtts_mod
+    def to_device(self, device: str) -> None:
+        self.device = device
+
+    def get_latents(self, wav_paths: Sequence[Path], config: SynthesisConfig) -> VoiceLatents:
+        return VoiceLatents(gpt_cond_latent=list(wav_paths), speaker_embedding="emb")
+
+    def synthesize(
+        self,
+        text: str,
+        latents: VoiceLatents,
+        config: SynthesisConfig,
+    ) -> SynthesisResult:
+        self.generated_texts.append(text)
+        wav = np.linspace(-0.2, 0.2, int(0.4 * config.sample_rate), dtype=np.float32)
+        return SynthesisResult(wav=wav, sample_rate=config.sample_rate, latency_seconds=0.01)
+
+    def stream(
+        self,
+        text: str,
+        latents: VoiceLatents,
+        config: SynthesisConfig,
+    ) -> Iterator[np.ndarray]:
+        self.generated_texts.append(text)
+        chunk = np.linspace(-0.15, 0.15, 2400, dtype=np.float32)
+        yield chunk
+        yield chunk
 
 
-_install_heavy_module_stubs()
+def _populate_dummy_model(model_dir: Path) -> None:
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / "config.json").write_text("{}", encoding="utf-8")
+    (model_dir / "model.pth").write_bytes(b"fake-weights")
+    (model_dir / "vocab.json").write_text("{}", encoding="utf-8")
+    (model_dir / "speakers_xtts.pth").write_bytes(b"fake-speakers")
 
 
 @pytest.fixture()
@@ -74,8 +91,8 @@ def api_env(tmp_path, monkeypatch):
     speakers_dir.mkdir()
     output_dir.mkdir()
     models_dir.mkdir()
-    (models_dir / "v2.0.2").mkdir()
-    (models_dir / "custom_v1").mkdir()
+    _populate_dummy_model(models_dir / "v2.0.2")
+    _populate_dummy_model(models_dir / "custom_v1")
 
     # Create a flat speaker and a multi-sample speaker directory
     (speakers_dir / "alice.wav").write_bytes(_make_wav_bytes(0.6))
@@ -93,27 +110,11 @@ def api_env(tmp_path, monkeypatch):
     monkeypatch.setenv("STREAM_MODE", "false")
     monkeypatch.setenv("STREAM_MODE_IMPROVE", "false")
 
-    # Reload server cleanly per test
     sys.modules.pop("xtts_api_server.server", None)
     import xtts_api_server.server as server
 
-    generated_texts = []
-
-    def fake_local_generation(text, speaker_name, speaker_wav, language, output_file):
-        generated_texts.append(text)
-        Path(output_file).write_bytes(_make_wav_bytes(0.4))
-
-    async def fake_stream_generation(text, speaker_name, speaker_wav, language, output_file):
-        generated_texts.append(text)
-        wav_bytes = _make_wav_bytes(0.4)
-        Path(output_file).write_bytes(wav_bytes)
-        yield b"\x01\x02" * 64
-        yield b"\x03\x04" * 64
-
-    server.XTTS.model = object()
-    server.XTTS.local_generation = fake_local_generation
-    server.XTTS.stream_generation = fake_stream_generation
-    server.XTTS.load_local_model = lambda load=True: setattr(server.XTTS, "model", object())
+    generated_texts: list[str] = []
+    server.XTTS.engine.backend = FakeBackend(generated_texts)
 
     from fastapi.testclient import TestClient
 
@@ -211,7 +212,6 @@ def test_sample_endpoint_and_path_traversal_protection(api_env):
     r = c.get("/sample/narrator/part1.wav")
     assert r.status_code == 200
 
-    # Traversal attempts must be rejected
     assert c.get("/sample/..%2F..%2Fetc%2Fpasswd").status_code in (400, 404)
     assert c.get("/sample//etc/passwd").status_code in (400, 404)
     assert c.get("/sample/missing.wav").status_code == 404
@@ -288,7 +288,7 @@ def test_tts_to_audio_file_and_literal_txt_security(api_env):
     assert Path(r.json()["output_path"]).is_file()
     assert api_env.generated_texts[-1] == str(secret_txt)
 
-    # Unsupported language returns 400 (not 500)
+    # Unsupported language returns 400
     r = c.post(
         "/tts_to_audio/",
         json={"text": "hello", "speaker_wav": "alice", "language": "xx"},
@@ -306,7 +306,6 @@ def test_tts_stream_cache_hit_and_stream_mode_guard(api_env):
     c = api_env.client
     xtts = api_env.server.XTTS
 
-    # Enable cache and verify /tts_stream works on both cache miss and cache hit (#58)
     xtts.enable_cache_results = True
     params = {"text": "Hello stream", "speaker_wav": "alice", "language": "en"}
 
@@ -315,48 +314,14 @@ def test_tts_stream_cache_hit_and_stream_mode_guard(api_env):
     assert r1.content[:4] == b"RIFF"
     assert len(r1.content) > 44
 
-    # Second call hits cache and must still stream valid audio bytes
+    # Second call hits cache and streams valid audio bytes
     r2 = c.get("/tts_stream", params=params)
     assert r2.status_code == 200
     assert r2.content[:4] == b"RIFF"
     assert len(r2.content) > 44
 
-    # When local --streaming-mode is enabled, /tts_stream returns a clear 400 (#47/#97)
+    # When local --streaming-mode is enabled, /tts_stream returns a clear 400
     with mock.patch.object(api_env.server, "STREAM_MODE", True):
         r3 = c.get("/tts_stream", params=params)
         assert r3.status_code == 400
         assert "--streaming-mode" in r3.json()["detail"]
-
-
-def test_torch_load_weights_only_false_helper():
-    import torch
-    from xtts_api_server.torch_compat import torch_load_weights_only_false
-
-    original = torch.load
-    with torch_load_weights_only_false():
-        # Default becomes weights_only=False
-        assert torch.load("checkpoint.pth")["weights_only"] is False
-        # Explicit weights_only=True is preserved
-        assert torch.load("checkpoint.pth", weights_only=True)["weights_only"] is True
-    assert torch.load is original
-
-    # Restores torch.load even on exception
-    with pytest.raises(RuntimeError):
-        with torch_load_weights_only_false():
-            raise RuntimeError("boom")
-    assert torch.load is original
-
-
-def test_filter_valid_voice_samples():
-    from xtts_api_server.voice_management import MIN_XTTS_SAMPLE_SECONDS, filter_valid_voice_samples
-
-    durations = {"ok.wav": 1.2, "short.wav": MIN_XTTS_SAMPLE_SECONDS - 0.05}
-
-    def get_dur(p):
-        if p == "broken.wav":
-            raise RuntimeError("bad wav")
-        return durations[p]
-
-    valid, rejected = filter_valid_voice_samples(["ok.wav", "short.wav", "broken.wav"], get_dur)
-    assert valid == ["ok.wav"]
-    assert [p for p, _ in rejected] == ["short.wav", "broken.wav"]
