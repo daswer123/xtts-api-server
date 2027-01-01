@@ -16,18 +16,26 @@ def create_directory_if_not_exists(directory):
         directory.mkdir(parents=True)
 
 def download_file(url, destination):
-    response = requests.get(url, stream=True)
+    destination = Path(destination)
+    temp_destination = destination.with_name(f"{destination.name}.part")
+    response = requests.get(url, stream=True, timeout=30)
+    response.raise_for_status()
     total_size_in_bytes = int(response.headers.get('content-length', 0))
     block_size = 1024  # 1 Kibibyte
 
     progress_bar = tqdm(total=total_size_in_bytes, unit='iB', unit_scale=True)
 
-    with open(destination, 'wb') as file:
-        for data in response.iter_content(block_size):
-            progress_bar.update(len(data))
-            file.write(data)
-
-    progress_bar.close()
+    try:
+        with open(temp_destination, 'wb') as file:
+            for data in response.iter_content(block_size):
+                if data:
+                    progress_bar.update(len(data))
+                    file.write(data)
+        os.replace(temp_destination, destination)
+    finally:
+        progress_bar.close()
+        if temp_destination.exists():
+            temp_destination.unlink()
 
 def install_package(package_link):
     subprocess.check_call([sys.executable, "-m", "pip", "install", package_link])
@@ -95,18 +103,16 @@ def upgrade_stream2sentence_package():
         logger.info("pip install --upgrade stream2sentence")
 
 def check_tts_version():
-    try:
-        tts_version = metadata.version("tts")
-        # print(f"[XTTS] TTS version: {tts_version}")
-
-        if version.parse(tts_version) != version.parse("0.21.3"):
-            upgrade_tts_package()
-            # print("[XTTS] TTS version is too old. Please upgrade to version 0.21.2 or later.")
-            # print("[XTTS] pip install --upgrade tts")
-        # else:
-            # logger.info("TTS version is up to date.")
-    except metadata.PackageNotFoundError:
-        print("TTS is not installed.")
+    """Log installed coqui-tts / TTS package version without force-downgrading."""
+    for pkg in ("coqui-tts", "TTS", "tts"):
+        try:
+            tts_version = metadata.version(pkg)
+            logger.debug(f"Detected {pkg}=={tts_version}")
+            return tts_version
+        except metadata.PackageNotFoundError:
+            continue
+    logger.warning("Neither 'coqui-tts' nor 'TTS' package was found in the environment.")
+    return None
 
 
 def check_stream2sentence_version():

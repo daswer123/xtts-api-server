@@ -39,6 +39,7 @@ class CoquiEngine(BaseEngine):
                  use_mps = False,
                  use_deepspeed = False,
                  prepare_text_for_synthesis_callback = None,
+                 device = None,
                  ):
         """
         Initializes a coqui voice realtime text to speech engine object.
@@ -106,7 +107,7 @@ class CoquiEngine(BaseEngine):
               logger.info(f"Loading custom model '{specific_model}' for streaming")
               self.local_model_path = os.path.join(local_models_path,specific_model)
 
-        self.synthesize_process = Process(target=CoquiEngine._synthesize_worker, args=(child_synthesize_pipe, model_name, cloning_reference_wav, language, self.main_synthesize_ready_event, level, self.speed, thread_count, stream_chunk_size, full_sentences, overlap_wav_len, temperature, length_penalty, repetition_penalty, top_k, top_p, enable_text_splitting, use_mps, self.local_model_path, use_deepspeed, self.voices_path))
+        self.synthesize_process = Process(target=CoquiEngine._synthesize_worker, args=(child_synthesize_pipe, model_name, cloning_reference_wav, language, self.main_synthesize_ready_event, level, self.speed, thread_count, stream_chunk_size, full_sentences, overlap_wav_len, temperature, length_penalty, repetition_penalty, top_k, top_p, enable_text_splitting, use_mps, self.local_model_path, use_deepspeed, self.voices_path, device))
         self.synthesize_process.start()
 
         logging.debug('Waiting for coqui text to speech synthesize model to start')
@@ -117,7 +118,7 @@ class CoquiEngine(BaseEngine):
         self.engine_name = "coqui"
 
     @staticmethod
-    def _synthesize_worker(conn, model_name, cloning_reference_wav: Union[str, List[str]], language, ready_event, loglevel, speed, thread_count, stream_chunk_size, full_sentences, overlap_wav_len, temperature, length_penalty, repetition_penalty, top_k, top_p, enable_text_splitting, use_mps, local_model_path, use_deepspeed, voices_path):
+    def _synthesize_worker(conn, model_name, cloning_reference_wav: Union[str, List[str]], language, ready_event, loglevel, speed, thread_count, stream_chunk_size, full_sentences, overlap_wav_len, temperature, length_penalty, repetition_penalty, top_k, top_p, enable_text_splitting, use_mps, local_model_path, use_deepspeed, voices_path, requested_device=None):
         """
         Worker process for the coqui text to speech synthesis model.
 
@@ -267,9 +268,16 @@ class CoquiEngine(BaseEngine):
             logging.debug(f"Setting torch threads to {thread_count}")
             torch.set_num_threads(int(str(thread_count)))
 
-            # Check if CUDA or MPS is available, else use CPU
+            # Check requested device first, then CUDA / MPS / CPU fallback
             logging.debug (f"Checking for CUDA and MPS availability")
-            if torch.cuda.is_available():
+            if requested_device:
+                if str(requested_device).startswith("cuda") and not torch.cuda.is_available():
+                    logging.warning(f"Requested device '{requested_device}' unavailable; falling back to CPU.")
+                    device = torch.device("cpu")
+                else:
+                    logging.info(f"Using requested device: {requested_device}")
+                    device = torch.device(requested_device)
+            elif torch.cuda.is_available():
                 logging.info("CUDA available, GPU inference used.")
                 device = torch.device("cuda")
             elif use_mps and torch.backends.mps.is_available() and torch.backends.mps.is_built():
@@ -281,31 +289,35 @@ class CoquiEngine(BaseEngine):
 
             logging.debug (f"Torch device set.")
 
+            from xtts_api_server.torch_compat import torch_load_weights_only_false
+
             if local_model_path:
                 logging.debug (f"Starting TTS with local path from {local_model_path} ")
 
                 config = load_config((os.path.join(local_model_path, "config.json")))
                 tts = setup_tts_model(config)
-                tts.load_checkpoint(
-                    config,
-                    checkpoint_path=os.path.join(local_model_path, "model.pth"),
-                    vocab_path=os.path.join(local_model_path, "vocab.json"),
-                    eval=True,
-                    use_deepspeed=use_deepspeed,
-                )                
+                with torch_load_weights_only_false():
+                    tts.load_checkpoint(
+                        config,
+                        checkpoint_path=os.path.join(local_model_path, "model.pth"),
+                        vocab_path=os.path.join(local_model_path, "vocab.json"),
+                        eval=True,
+                        use_deepspeed=use_deepspeed,
+                    )
             else:
                 model_path = os.path.join(get_user_data_dir("tts"), model_name.replace("/", "--"))
                 logging.debug (f"Starting TTS with autoupdate from {model_path} ")
 
                 config = load_config((os.path.join(model_path, "config.json")))
                 tts = setup_tts_model(config)
-                tts.load_checkpoint(
-                    config,
-                    checkpoint_path=os.path.join(model_path, "model.pth"),
-                    vocab_path=os.path.join(model_path, "vocab.json"),
-                    eval=True,
-                    use_deepspeed=use_deepspeed,
-                )
+                with torch_load_weights_only_false():
+                    tts.load_checkpoint(
+                        config,
+                        checkpoint_path=os.path.join(model_path, "model.pth"),
+                        vocab_path=os.path.join(model_path, "vocab.json"),
+                        eval=True,
+                        use_deepspeed=use_deepspeed,
+                    )
             tts.to(device)
 
             logging.debug("XTTS Model loaded.")
@@ -478,7 +490,7 @@ class CoquiEngine(BaseEngine):
         text = text.replace("</s>", "")
         text = re.sub("```.*```", "", text, flags=re.DOTALL)
         text = re.sub("`.*`", "", text, flags=re.DOTALL)
-        text = re.sub("\(.*\)", "", text, flags=re.DOTALL)
+        text = re.sub(r"\(.*\)", "", text, flags=re.DOTALL)
         text = text.replace("```", "")
         text = text.replace("...", " ")
         text = text.replace("»", "")
