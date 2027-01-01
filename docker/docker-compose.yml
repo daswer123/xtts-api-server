@@ -1,8 +1,6 @@
-version: '3.4'
-
 services:
   xttsapiserver:
-    image: xttsapiserver
+    image: xtts-api-server:local
     env_file: .env
     build:
       context: ..
@@ -16,5 +14,5 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              device_ids: ['0']
+              device_ids: ["${GPU_DEVICE_ID:-0}"]
               capabilities: [gpu]
